@@ -29,7 +29,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Mapping, NamedTuple, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiohttp
@@ -42,6 +42,7 @@ log = logging.getLogger("embedder")
 # ---- Rewriting configuration -------------------------------------------------
 
 # In order of preference. Later mirrors are used when earlier ones are down.
+# A mirror can include a path, which goes in front of the post's own path.
 DEFAULT_MIRRORS: Dict[str, Tuple[str, ...]] = {
     "twitter.com": ("fixupx.com", "vxtwitter.com"),
     "x.com": ("fixupx.com", "vxtwitter.com"),
@@ -49,7 +50,24 @@ DEFAULT_MIRRORS: Dict[str, Tuple[str, ...]] = {
     "reddit.com": ("vxreddit.com", "rxddit.com"),
     "tiktok.com": ("tiktokfix.com", "tnktok.com"),
     "bsky.app": ("bskx.app", "fxbsky.app"),
+    "facebook.com": ("facebed.com", "facebed.seria.moe"),
+    "twitch.tv": ("fxtwitch.seria.moe", "mbedfx.app/tw"),
+    "bilibili.com": ("vxbilibili.com", "fxbilibili.seria.moe"),
+    "pixiv.net": ("phixiv.net", "ppxiv.net"),
+    "tumblr.com": ("txtumblr.com", "tpmblr.com"),
+    "threads.com": ("vxthreads.com", "fixthreads.seria.moe"),
+    "pinterest.com": ("pinterestez.com", "mbedfx.app/pn"),
 }
+
+# Each host, and any subdomain of it, belongs to a DEFAULT_MIRRORS key.
+SOURCE_HOSTS: Dict[str, str] = {
+    **{source: source for source in DEFAULT_MIRRORS},
+    "vxtiktok.com": "tiktok.com",
+    "threads.net": "threads.com",
+    "pin.it": "pinterest.com",
+}
+# Pinterest has a domain per country, such as pinterest.co.uk and pinterest.de.
+PINTEREST_HOST_RE = re.compile(r"(?:[a-z-]+\.)?pinterest\.(?:com?\.)?[a-z]{2,3}")
 
 # .env settings that replace the list above, one site at a time.
 MIRROR_ENV: Dict[str, Tuple[str, ...]] = {
@@ -58,8 +76,69 @@ MIRROR_ENV: Dict[str, Tuple[str, ...]] = {
     "MIRRORS_REDDIT": ("reddit.com",),
     "MIRRORS_TIKTOK": ("tiktok.com",),
     "MIRRORS_BLUESKY": ("bsky.app",),
+    "MIRRORS_FACEBOOK": ("facebook.com",),
+    "MIRRORS_TWITCH": ("twitch.tv",),
+    "MIRRORS_BILIBILI": ("bilibili.com",),
+    "MIRRORS_PIXIV": ("pixiv.net",),
+    "MIRRORS_TUMBLR": ("tumblr.com",),
+    "MIRRORS_THREADS": ("threads.com",),
+    "MIRRORS_PINTEREST": ("pinterest.com",),
 }
-HOSTNAME_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}")
+MIRROR_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}(?:/[a-z0-9_-]+)*")
+
+
+class PostRule(NamedTuple):
+    """One kind of link to rewrite, matched against "host/path"."""
+
+    pattern: str
+    path: str
+    required: Tuple[str, ...] = ()
+    optional: Tuple[str, ...] = ()
+
+
+# Sites where only links to a post are rewritten. Anything else on them, such as
+# a profile, is left alone. Query parameters not named here are dropped.
+POST_RULES: Dict[str, Tuple[PostRule, ...]] = {
+    "facebook.com": (
+        PostRule(
+            r"(?:\w+\.)?facebook\.com/(?P<path>reel/\d+|share/(?:[rvp]/)?[\w-]+"
+            r"|groups/[\w.-]+/(?:posts|permalink)/\d+"
+            r"|[\w.-]+/(?:posts|videos)/(?:[^/]+/)?[\w-]+)",
+            "/{path}",
+        ),
+        PostRule(r"(?:\w+\.)?facebook\.com/watch", "/watch/", required=("v",)),
+        PostRule(r"(?:\w+\.)?facebook\.com/photo(?:\.php)?", "/photo/", required=("fbid",)),
+        PostRule(
+            r"(?:\w+\.)?facebook\.com/(?P<path>(?:story|permalink)\.php)",
+            "/{path}",
+            required=("story_fbid", "id"),
+        ),
+    ),
+    "twitch.tv": (
+        PostRule(r"clips\.twitch\.tv/(?P<id>[\w-]{10,})", "/clip/{id}"),
+        PostRule(r"(?:m\.)?twitch\.tv/(?:\w+/)?clip/(?P<id>[\w-]+)", "/clip/{id}"),
+    ),
+    "bilibili.com": (
+        PostRule(
+            r"(?:m\.)?bilibili\.com/(?P<path>(?:en/)?video/(?:BV\w+|av\d+))",
+            "/{path}",
+            optional=("p",),
+        ),
+    ),
+    "pixiv.net": (PostRule(r"pixiv\.net/(?P<path>(?:en/)?artworks/\d+)", "/{path}"),),
+    "tumblr.com": (
+        PostRule(
+            r"tumblr\.com/(?:blog/view/)?(?P<blog>[\w-]+)/(?P<id>\d{6,})", "/{blog}/{id}"
+        ),
+        PostRule(r"(?P<blog>[\w-]+)\.tumblr\.com/post/(?P<id>\d+)", "/{blog}/{id}"),
+    ),
+    "threads.com": (
+        PostRule(
+            r"threads\.(?:com|net)/(?P<path>(?:@[\w.]+/post|share|t)/[\w-]+)", "/{path}"
+        ),
+    ),
+    "pinterest.com": (PostRule(r"[^/]+/pin/(?:[^/]*--)?(?P<id>\d+)", "/pin/{id}"),),
+}
 
 SKIP_HOSTS = {
     "fxtwitter.com",
@@ -78,7 +157,7 @@ SKIP_HOSTS = {
     "bskyx.app",
 }
 
-TIKTOK_SHORT_HOSTS = {"vm.tiktok.com", "vt.tiktok.com"}
+SHORT_LINK_HOSTS = {"vm.tiktok.com", "vt.tiktok.com", "pin.it"}
 
 # Code spans and <links> are matched first so the URLs inside them are skipped.
 # A URL ends before || and drops trailing punctuation and closing markdown.
@@ -132,6 +211,9 @@ REPOST_DB = Path(__file__).with_name("reposts.db")
 # Mirrors only serve embeds to Discord, so the check has to ask as Discord does.
 MIRROR_CHECK_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
 MIRROR_CHECK_TIMEOUT = aiohttp.ClientTimeout(total=5)
+# Facebook mirrors work, but often need more than 5 seconds.
+SLOW_MIRROR_CHECK_TIMEOUT = aiohttp.ClientTimeout(total=12)
+SLOW_SOURCES = {"facebook.com"}
 MIRROR_CHECK_TTL = 300.0
 
 # Edit/delete reports for a single server. Rewrites still follow ALLOWED_GUILD_IDS.
@@ -169,20 +251,11 @@ def pick_source(host: Optional[str]) -> Optional[str]:
     h = normalize_host(host)
     if not h or is_skipped_host(h):
         return None
-    if h == "twitter.com" or h.endswith(".twitter.com"):
-        return "twitter.com"
-    if h == "x.com" or h.endswith(".x.com"):
-        return "x.com"
-    if h == "instagram.com" or h.endswith(".instagram.com"):
-        return "instagram.com"
-    if h == "reddit.com" or h.endswith(".reddit.com"):
-        return "reddit.com"
-    if h == "tiktok.com" or h.endswith(".tiktok.com"):
-        return "tiktok.com"
-    if h == "vxtiktok.com" or h.endswith(".vxtiktok.com"):
-        return "tiktok.com"
-    if h == "bsky.app" or h.endswith(".bsky.app"):
-        return "bsky.app"
+    for known, source in SOURCE_HOSTS.items():
+        if h == known or h.endswith("." + known):
+            return source
+    if PINTEREST_HOST_RE.fullmatch(h):
+        return "pinterest.com"
     return None
 
 
@@ -196,7 +269,7 @@ def needs_resolve(url: str) -> bool:
     host = normalize_host(parsed.hostname)
     if host == "instagram.com" or host.endswith(".instagram.com"):
         return parsed.path.startswith("/share/")
-    return host in TIKTOK_SHORT_HOSTS
+    return host in SHORT_LINK_HOSTS
 
 
 def strip_tracking(url: str) -> str:
@@ -211,6 +284,21 @@ def strip_tracking(url: str) -> str:
         and not key.lower().startswith("utm_")
     ]
     return urlunparse(parsed._replace(query=urlencode(kept), fragment=""))
+
+
+def post_target(source: str, url: str) -> Optional[str]:
+    """The path and query of a post on a POST_RULES site, or None if it isn't one."""
+    parsed = urlparse(url)
+    location = normalize_host(parsed.hostname) + parsed.path
+    query = dict(parse_qsl(parsed.query))
+    for rule in POST_RULES[source]:
+        match = re.match(rule.pattern + r"(?=/|$)", location)
+        if match is None or any(key not in query for key in rule.required):
+            continue
+        kept = {key: query[key] for key in rule.required + rule.optional if key in query}
+        target = rule.path.format(**match.groupdict())
+        return f"{target}?{urlencode(kept)}" if kept else target
+    return None
 
 
 def rewrite_resolved(url: str, mirror: Optional[str] = None) -> Optional[str]:
@@ -230,10 +318,18 @@ def rewrite_resolved(url: str, mirror: Optional[str] = None) -> Optional[str]:
     if source == "instagram.com" and not is_instagram_embeddable(parsed.path):
         return None
 
-    cleaned = urlparse(strip_tracking(url))
-    new_url = urlunparse(
-        cleaned._replace(scheme="https", netloc=mirror or DEFAULT_MIRRORS[source][0])
-    )
+    mirror = mirror or DEFAULT_MIRRORS[source][0]
+    if source in POST_RULES:
+        target = post_target(source, url)
+        if target is None:
+            return None
+        if mirror.startswith("fxbilibili."):
+            # It answers 404 to the English version of a link.
+            target = target.replace("/en/", "/", 1)
+    else:
+        cleaned = urlparse(strip_tracking(url))
+        target = urlunparse(cleaned._replace(scheme="", netloc=""))
+    new_url = f"https://{mirror}{target}"
     return new_url if new_url != url else None
 
 
@@ -269,8 +365,8 @@ def parse_mirrors(env: Mapping[str, str]) -> Dict[str, Tuple[str, ...]]:
             part.strip().lower() for part in env.get(name, "").split(",") if part.strip()
         )
         for host in hosts:
-            if not HOSTNAME_RE.fullmatch(host):
-                raise ValueError(f"{name}: {host!r} is not a hostname like fixupx.com")
+            if not MIRROR_RE.fullmatch(host):
+                raise ValueError(f"{name}: {host!r} is not a mirror like fixupx.com")
         if hosts:
             mirrors.update(dict.fromkeys(sources, hosts))
     return mirrors
@@ -608,13 +704,20 @@ class MirrorPicker:
         first = rewrite_resolved(url, hosts[0])
         if first is None or len(hosts) == 1:
             return first
+        timeout = SLOW_MIRROR_CHECK_TIMEOUT if source in SLOW_SOURCES else MIRROR_CHECK_TIMEOUT
         for host in hosts:
             candidate = rewrite_resolved(url, host)
-            if candidate and await self._is_up(host, candidate, session):
+            if candidate and await self._is_up(host, candidate, session, timeout):
                 return candidate
         return first
 
-    async def _is_up(self, host: str, url: str, session: aiohttp.ClientSession) -> bool:
+    async def _is_up(
+        self,
+        host: str,
+        url: str,
+        session: aiohttp.ClientSession,
+        timeout: aiohttp.ClientTimeout,
+    ) -> bool:
         known = self._checks.get(host)
         if known is not None and self.clock() - known[0] < self.ttl:
             return known[1]
@@ -623,7 +726,7 @@ class MirrorPicker:
                 url,
                 allow_redirects=False,
                 headers={"User-Agent": MIRROR_CHECK_UA},
-                timeout=MIRROR_CHECK_TIMEOUT,
+                timeout=timeout,
             ) as resp:
                 # A 404 is about the post, not the mirror.
                 up = resp.status < 500

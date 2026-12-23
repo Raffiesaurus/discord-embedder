@@ -179,8 +179,8 @@ class MirrorTests(QuietTestCase):
         self.assertEqual(mirrors["twitter.com"], ("a.co", "b.co"))
         self.assertEqual(mirrors["reddit.com"], bot.DEFAULT_MIRRORS["reddit.com"])
 
-    def test_env_rejects_values_that_are_not_hostnames(self) -> None:
-        for raw in ("https://a.co", "a.co/path", "nope"):
+    def test_env_rejects_values_that_are_not_mirrors(self) -> None:
+        for raw in ("https://a.co", "a.co/", "a.co/x?y=1", "nope"):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 bot.parse_mirrors({"MIRRORS_TIKTOK": raw})
 

@@ -21,16 +21,27 @@ logged.
 | Reddit | `vxreddit.com` | `rxddit.com` | `MIRRORS_REDDIT` |
 | TikTok | `tiktokfix.com` | `tnktok.com` | `MIRRORS_TIKTOK` |
 | Bluesky | `bskx.app` | `fxbsky.app` | `MIRRORS_BLUESKY` |
+| Facebook | `facebed.com` | `facebed.seria.moe` | `MIRRORS_FACEBOOK` |
+| Twitch clips | `fxtwitch.seria.moe` | `mbedfx.app/tw` | `MIRRORS_TWITCH` |
+| Bilibili | `vxbilibili.com` | `fxbilibili.seria.moe` | `MIRRORS_BILIBILI` |
+| Pixiv | `phixiv.net` | `ppxiv.net` | `MIRRORS_PIXIV` |
+| Tumblr | `txtumblr.com` | `tpmblr.com` | `MIRRORS_TUMBLR` |
+| Threads | `vxthreads.com` | `fixthreads.seria.moe` | `MIRRORS_THREADS` |
+| Pinterest | `pinterestez.com` | `mbedfx.app/pn` | `MIRRORS_PINTEREST` |
+
+From Facebook down, only links to a post, clip, pin, artwork or video are
+rewritten. Profiles, Twitch channels, Pinterest boards, Facebook Marketplace,
+`fb.watch` and `b23.tv` links are left alone.
 
 The backup is used when the first mirror returns a server error or does not
-answer within 5 seconds. Each result is remembered for 5 minutes. If every
+answer within 5 seconds (12 for Facebook). Each result is remembered for 5 minutes. If every
 mirror is down, the first one is used. To change the list for a site, put its
 setting in `.env` with the hosts in order of preference, then restart the bot.
 A site with only one mirror listed is not checked.
 
 Instagram `/share/*` links are resolved to a canonical `/p`, `/reel`, `/reels`,
 or `/tv` URL first. TikTok short links (`vm.tiktok.com`, `vt.tiktok.com`) are
-resolved the same way. Stories are mirrored; profile-only Instagram URLs are left
+resolved the same way, and so are Pinterest `pin.it` links. Stories are mirrored; profile-only Instagram URLs are left
 alone.
 
 ## Requirements
