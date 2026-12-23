@@ -10,6 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from bot import (
+    BROWSER_UA,
+    RESOLVER_UA,
     apply_rewrites,
     is_instagram_embeddable,
     is_skipped_host,
@@ -38,9 +40,11 @@ class FakeSession:
         self.final_url = final_url
         self.heads = 0
         self.gets = 0
+        self.user_agents: list[str] = []
 
     def head(self, url: str, **kwargs: object) -> FakeResponse:
         self.heads += 1
+        self.user_agents.append(kwargs["headers"]["User-Agent"])  # type: ignore[index]
         return FakeResponse(self.final_url)
 
     def get(self, url: str, **kwargs: object) -> FakeResponse:
@@ -102,11 +106,11 @@ class RewriteResolvedTests(unittest.TestCase):
     def test_reddit_and_bsky(self) -> None:
         self.assertEqual(
             rewrite_resolved("https://www.reddit.com/r/foo/comments/abc/title/"),
-            "https://rxddit.com/r/foo/comments/abc/title/",
+            "https://vxreddit.com/r/foo/comments/abc/title/",
         )
         self.assertEqual(
             rewrite_resolved("https://old.reddit.com/r/foo/comments/abc/title/"),
-            "https://rxddit.com/r/foo/comments/abc/title/",
+            "https://vxreddit.com/r/foo/comments/abc/title/",
         )
         self.assertEqual(
             rewrite_resolved("https://bsky.app/profile/user.bsky.social/post/abc"),
@@ -204,6 +208,23 @@ class ResolveTests(unittest.TestCase):
         )
         self.assertEqual(result, "https://oginstagram.com/reel/Canonical/")
         self.assertEqual(session.heads, 1)
+
+    def test_rewrite_one_resolves_untyped_instagram_share(self) -> None:
+        # Instagram only redirects /share/ links for non-browser user agents.
+        session = FakeSession("https://www.instagram.com/reel/Canonical/?fqnt=abc123")
+        result = asyncio.run(
+            rewrite_one("https://www.instagram.com/share/AbC-123", session)  # type: ignore[arg-type]
+        )
+        self.assertEqual(result, "https://oginstagram.com/reel/Canonical/")
+        self.assertEqual(session.user_agents, [RESOLVER_UA])
+        self.assertNotIn("Chrome", RESOLVER_UA)
+
+    def test_tiktok_short_keeps_browser_user_agent(self) -> None:
+        session = FakeSession("https://www.tiktok.com/@user/video/999")
+        asyncio.run(
+            rewrite_one("https://vm.tiktok.com/ZSabcde/", session)  # type: ignore[arg-type]
+        )
+        self.assertEqual(session.user_agents, [BROWSER_UA])
 
     def test_rewrite_one_resolves_tiktok_short(self) -> None:
         session = FakeSession("https://www.tiktok.com/@user/video/999")

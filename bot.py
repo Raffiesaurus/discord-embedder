@@ -10,6 +10,9 @@ In one server, edits and deletes are also posted to a log channel. The text
 comes from a short in-memory cache. Deletes this bot makes while rewriting a
 link are not logged.
 
+The author of each repost is kept in a small SQLite file so that person can
+remove it later with the "Delete my repost" message command.
+
 Requires the Message Content intent, plus Manage Messages and Manage Webhooks
 in target channels. The log channel needs Send Messages and Embed Links.
 """
@@ -20,47 +23,71 @@ import asyncio
 import logging
 import os
 import re
+import sqlite3
 import sys
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, replace
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from pathlib import Path
+from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
 import aiohttp
 import discord
+from discord import app_commands
 from dotenv import load_dotenv
 
 log = logging.getLogger("embedder")
 
 # ---- Rewriting configuration -------------------------------------------------
 
-DEFAULT_MIRRORS: Dict[str, str] = {
-    "twitter.com": "fixupx.com",
-    "x.com": "fixupx.com",
-    "instagram.com": "oginstagram.com",
-    "reddit.com": "vxreddit.com",
-    "tiktok.com": "tiktokfix.com",
-    "bsky.app": "bskx.app",
+# In order of preference. Later mirrors are used when earlier ones are down.
+DEFAULT_MIRRORS: Dict[str, Tuple[str, ...]] = {
+    "twitter.com": ("fixupx.com", "vxtwitter.com"),
+    "x.com": ("fixupx.com", "vxtwitter.com"),
+    "instagram.com": ("oginstagram.com", "uuinstagram.com"),
+    "reddit.com": ("vxreddit.com", "rxddit.com"),
+    "tiktok.com": ("tiktokfix.com", "tnktok.com"),
+    "bsky.app": ("bskx.app", "fxbsky.app"),
 }
+
+# .env settings that replace the list above, one site at a time.
+MIRROR_ENV: Dict[str, Tuple[str, ...]] = {
+    "MIRRORS_TWITTER": ("twitter.com", "x.com"),
+    "MIRRORS_INSTAGRAM": ("instagram.com",),
+    "MIRRORS_REDDIT": ("reddit.com",),
+    "MIRRORS_TIKTOK": ("tiktok.com",),
+    "MIRRORS_BLUESKY": ("bsky.app",),
+}
+HOSTNAME_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}")
 
 SKIP_HOSTS = {
     "fxtwitter.com",
     "fixupx.com",
+    "vxtwitter.com",
     "kkinstagram.com",
     "uuinstagram.com",
     "instagramez.com",
     "oginstagram.com",
     "vxreddit.com",
-    "rxeddit.com",
+    "rxddit.com",
     "tiktokfix.com",
+    "tnktok.com",
     "bskx.app",
+    "fxbsky.app",
     "bskyx.app",
 }
 
 TIKTOK_SHORT_HOSTS = {"vm.tiktok.com", "vt.tiktok.com"}
 
-# Bare-bones URL matcher that avoids trailing punctuation that breaks embeds.
-URL_RE = re.compile(r"https?://[^\s<]+[^<.,:;\"')\]\s]")
+# Code spans and <links> are matched first so the URLs inside them are skipped.
+# A URL ends before || and drops trailing punctuation and closing markdown.
+LINK_RE = re.compile(
+    r"(?P<tick>`+)(?!`).+?(?<!`)(?P=tick)(?!`)"
+    r"|<https?://[^\s>]+>"
+    r"|(?P<url>https?://(?:(?!\|\|)[^\s<])+(?<![.,:;\"')\]|*~`]))",
+    re.DOTALL,
+)
 
 # /p, /reel, /reels, /tv (optionally under a username) and /stories/.
 # /share/* is excluded — those must be HTTP-resolved first.
@@ -72,6 +99,7 @@ IG_EMBEDDABLE_PATH = re.compile(
 TRACKING_QUERY_EXACT = {
     "igsh",
     "igshid",
+    "fqnt",
     "fbclid",
     "gclid",
     "mc_cid",
@@ -94,8 +122,17 @@ BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36"
 )
+# Instagram serves browsers a 200 page for /share/ links instead of a redirect.
+RESOLVER_UA = "LinkResolver/1.0"
 MAX_SEEN = 4000
 MAX_FILES = 10
+MAX_MESSAGE_LENGTH = 2000
+REPOST_DB = Path(__file__).with_name("reposts.db")
+
+# Mirrors only serve embeds to Discord, so the check has to ask as Discord does.
+MIRROR_CHECK_UA = "Mozilla/5.0 (compatible; Discordbot/2.0; +https://discordapp.com)"
+MIRROR_CHECK_TIMEOUT = aiohttp.ClientTimeout(total=5)
+MIRROR_CHECK_TTL = 300.0
 
 # Edit/delete reports for a single server. Rewrites still follow ALLOWED_GUILD_IDS.
 AUDIT_GUILD_ID = 763081865455206450
@@ -176,9 +213,9 @@ def strip_tracking(url: str) -> str:
     return urlunparse(parsed._replace(query=urlencode(kept), fragment=""))
 
 
-def rewrite_resolved(url: str) -> Optional[str]:
+def rewrite_resolved(url: str, mirror: Optional[str] = None) -> Optional[str]:
     """
-    Swap a fully-resolved social URL onto its mirror host.
+    Swap a fully-resolved social URL onto a mirror host (the default if not given).
     Returns None when the URL should be left alone.
     """
     parsed = urlparse(url)
@@ -193,23 +230,50 @@ def rewrite_resolved(url: str) -> Optional[str]:
     if source == "instagram.com" and not is_instagram_embeddable(parsed.path):
         return None
 
-    mirror = DEFAULT_MIRRORS.get(source)
-    if not mirror:
-        return None
-
     cleaned = urlparse(strip_tracking(url))
     new_url = urlunparse(
-        cleaned._replace(scheme="https", netloc=mirror)
+        cleaned._replace(scheme="https", netloc=mirror or DEFAULT_MIRRORS[source][0])
     )
     return new_url if new_url != url else None
 
 
+def find_links(text: str) -> List[str]:
+    """URLs that Discord would embed. Skips <links> and links inside code."""
+    return [match["url"] for match in LINK_RE.finditer(text) if match["url"]]
+
+
 def apply_rewrites(text: str, replacements: Sequence[Tuple[str, str]]) -> str:
-    """Replace original URLs with mirrors, longest match first."""
-    out = text
-    for original, mirror in sorted(replacements, key=lambda pair: len(pair[0]), reverse=True):
-        out = out.replace(original, mirror)
-    return out
+    """Replace the URLs find_links() reports, leaving everything else as it was."""
+    mirrors = dict(replacements)
+    return LINK_RE.sub(lambda match: mirrors.get(match["url"], match[0]), text)
+
+
+def reply_line(name: Optional[str], jump_url: str) -> str:
+    """Small-text line standing in for the reply header webhooks cannot send."""
+    if not name:
+        return f"-# ↪ Replying to [a message](<{jump_url}>)"
+    safe = discord.utils.escape_markdown(discord.utils.escape_mentions(name))
+    return f"-# ↪ Replying to **{safe}** · [jump](<{jump_url}>)"
+
+
+def with_reply_line(content: str, line: str) -> str:
+    combined = f"{line}\n{content}"
+    return combined if len(combined) <= MAX_MESSAGE_LENGTH else content
+
+
+def parse_mirrors(env: Mapping[str, str]) -> Dict[str, Tuple[str, ...]]:
+    """DEFAULT_MIRRORS with any MIRRORS_* settings applied."""
+    mirrors = dict(DEFAULT_MIRRORS)
+    for name, sources in MIRROR_ENV.items():
+        hosts = tuple(
+            part.strip().lower() for part in env.get(name, "").split(",") if part.strip()
+        )
+        for host in hosts:
+            if not HOSTNAME_RE.fullmatch(host):
+                raise ValueError(f"{name}: {host!r} is not a hostname like fixupx.com")
+        if hosts:
+            mirrors.update(dict.fromkeys(sources, hosts))
+    return mirrors
 
 
 def parse_allowed_guilds(raw: Optional[str]) -> Optional[set[int]]:
@@ -466,10 +530,47 @@ def format_bulk_delete_embeds(
     return embeds
 
 
+# ---- Repost authors ----------------------------------------------------------
+
+class RepostStore:
+    """Who each repost belongs to, kept on disk so it survives a restart."""
+
+    def __init__(self, path: str) -> None:
+        self._db = sqlite3.connect(path)
+        with self._db:
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS reposts "
+                "(message_id INTEGER PRIMARY KEY, author_id INTEGER NOT NULL)"
+            )
+
+    def record(self, message_id: int, author_id: int) -> None:
+        with self._db:
+            self._db.execute(
+                "INSERT OR REPLACE INTO reposts VALUES (?, ?)", (message_id, author_id)
+            )
+
+    def author_of(self, message_id: int) -> Optional[int]:
+        row = self._db.execute(
+            "SELECT author_id FROM reposts WHERE message_id = ?", (message_id,)
+        ).fetchone()
+        return row[0] if row else None
+
+    def forget(self, message_ids: Iterable[int]) -> None:
+        with self._db:
+            self._db.executemany(
+                "DELETE FROM reposts WHERE message_id = ?",
+                [(message_id,) for message_id in message_ids],
+            )
+
+    def close(self) -> None:
+        self._db.close()
+
+
 # ---- HTTP resolve ------------------------------------------------------------
 
 async def resolve_redirect(session: aiohttp.ClientSession, url: str) -> Optional[str]:
-    headers = {"User-Agent": BROWSER_UA}
+    is_instagram = pick_source(urlparse(url).hostname) == "instagram.com"
+    headers = {"User-Agent": RESOLVER_UA if is_instagram else BROWSER_UA}
     try:
         async with session.head(url, allow_redirects=True, headers=headers) as resp:
             final = str(resp.url)
@@ -485,7 +586,60 @@ async def resolve_redirect(session: aiohttp.ClientSession, url: str) -> Optional
         return None
 
 
-async def rewrite_one(url: str, session: aiohttp.ClientSession) -> Optional[str]:
+class MirrorPicker:
+    """Chooses the first mirror that is up, remembering each check for a while."""
+
+    def __init__(
+        self,
+        mirrors: Mapping[str, Tuple[str, ...]],
+        ttl: float = MIRROR_CHECK_TTL,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.mirrors = mirrors
+        self.ttl = ttl
+        self.clock = clock
+        self._checks: Dict[str, Tuple[float, bool]] = {}
+
+    async def rewrite(self, url: str, session: aiohttp.ClientSession) -> Optional[str]:
+        source = pick_source(urlparse(url).hostname)
+        if source is None:
+            return None
+        hosts = self.mirrors[source]
+        first = rewrite_resolved(url, hosts[0])
+        if first is None or len(hosts) == 1:
+            return first
+        for host in hosts:
+            candidate = rewrite_resolved(url, host)
+            if candidate and await self._is_up(host, candidate, session):
+                return candidate
+        return first
+
+    async def _is_up(self, host: str, url: str, session: aiohttp.ClientSession) -> bool:
+        known = self._checks.get(host)
+        if known is not None and self.clock() - known[0] < self.ttl:
+            return known[1]
+        try:
+            async with session.get(
+                url,
+                allow_redirects=False,
+                headers={"User-Agent": MIRROR_CHECK_UA},
+                timeout=MIRROR_CHECK_TIMEOUT,
+            ) as resp:
+                # A 404 is about the post, not the mirror.
+                up = resp.status < 500
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            up = False
+        if not up:
+            log.warning("Mirror %s looks down; trying the next one", host)
+        self._checks[host] = (self.clock(), up)
+        return up
+
+
+async def rewrite_one(
+    url: str,
+    session: aiohttp.ClientSession,
+    picker: Optional[MirrorPicker] = None,
+) -> Optional[str]:
     try:
         current = url
         if needs_resolve(url):
@@ -493,6 +647,8 @@ async def rewrite_one(url: str, session: aiohttp.ClientSession) -> Optional[str]
             if not resolved:
                 return None
             current = resolved
+        if picker is not None:
+            return await picker.rewrite(current, session)
         return rewrite_resolved(current)
     except Exception:
         log.exception("Rewrite failed for %s", url)
@@ -502,12 +658,20 @@ async def rewrite_one(url: str, session: aiohttp.ClientSession) -> Optional[str]
 # ---- Discord client ----------------------------------------------------------
 
 class Embedder(discord.Client):
-    def __init__(self) -> None:
+    def __init__(self, reposts: RepostStore) -> None:
         intents = discord.Intents.default()
         intents.message_content = True
         super().__init__(intents=intents)
         self.http_session: Optional[aiohttp.ClientSession] = None
         self.allowed_guilds = parse_allowed_guilds(os.getenv("ALLOWED_GUILD_IDS"))
+        self.mirrors = MirrorPicker(parse_mirrors(os.environ))
+        self.reposts = reposts
+        self.tree = app_commands.CommandTree(self)
+        delete_command = app_commands.ContextMenu(
+            name="Delete my repost", callback=self.delete_my_repost
+        )
+        delete_command.guild_only = True
+        self.tree.add_command(delete_command)
         self._webhooks: Dict[int, discord.Webhook] = {}
         self._seen: OrderedDict[int, None] = OrderedDict()
         self._snapshots = SnapshotCache()
@@ -516,11 +680,16 @@ class Embedder(discord.Client):
 
     async def setup_hook(self) -> None:
         self.http_session = aiohttp.ClientSession(timeout=HTTP_TIMEOUT)
+        try:
+            await self.tree.sync()
+        except discord.HTTPException:
+            log.warning("Could not register the Delete my repost command", exc_info=True)
 
     async def close(self) -> None:
         if self.http_session and not self.http_session.closed:
             await self.http_session.close()
         await super().close()
+        self.reposts.close()
 
     def _mark_seen(self, message_id: int) -> bool:
         if message_id in self._seen:
@@ -552,6 +721,38 @@ class Embedder(discord.Client):
             AUDIT_CHANNEL_ID,
             guilds,
         )
+
+    async def delete_my_repost(
+        self, interaction: discord.Interaction, message: discord.Message
+    ) -> None:
+        await interaction.response.defer(ephemeral=True)
+        author_id = self.reposts.author_of(message.id)
+        if author_id is None:
+            reply = "That isn't a repost I have a record of."
+        elif author_id != interaction.user.id:
+            reply = "Only the person who posted that can delete it."
+        else:
+            try:
+                await message.delete()
+                reply = "Deleted."
+            except discord.NotFound:
+                reply = "That message is already gone."
+            except discord.HTTPException:
+                log.warning("Could not delete repost %s", message.id, exc_info=True)
+                reply = "I couldn't delete that. I may be missing Manage Messages here."
+        await interaction.followup.send(reply, ephemeral=True)
+
+    def _record_repost(self, message_id: int, author_id: int) -> None:
+        try:
+            self.reposts.record(message_id, author_id)
+        except sqlite3.Error:
+            log.exception("Could not save the author of repost %s", message_id)
+
+    def _forget_reposts(self, message_ids: Iterable[int]) -> None:
+        try:
+            self.reposts.forget(message_ids)
+        except sqlite3.Error:
+            log.exception("Could not remove deleted reposts")
 
     async def on_message(self, message: discord.Message) -> None:
         self._remember_message(message)
@@ -595,6 +796,7 @@ class Embedder(discord.Client):
         await self._post_audit([embed])
 
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
+        self._forget_reposts([payload.message_id])
         if payload.guild_id != AUDIT_GUILD_ID:
             return
         if consume_bot_delete(self._bot_deleted, payload.message_id):
@@ -612,6 +814,7 @@ class Embedder(discord.Client):
         await self._post_audit([embed])
 
     async def on_raw_bulk_message_delete(self, payload: discord.RawBulkMessageDeleteEvent) -> None:
+        self._forget_reposts(payload.message_ids)
         if payload.guild_id != AUDIT_GUILD_ID:
             return
         cached = {message.id: message for message in payload.cached_messages}
@@ -646,7 +849,7 @@ class Embedder(discord.Client):
             return
 
         content = message.content or ""
-        found = URL_RE.findall(content)
+        found = find_links(content)
         if not found:
             return
 
@@ -656,7 +859,7 @@ class Embedder(discord.Client):
             return
 
         unique: List[str] = list(dict.fromkeys(found))
-        mirrors = await asyncio.gather(*(rewrite_one(url, session) for url in unique))
+        mirrors = await asyncio.gather(*(rewrite_one(url, session, self.mirrors) for url in unique))
         replacements = [
             (original, mirror)
             for original, mirror in zip(unique, mirrors)
@@ -672,6 +875,13 @@ class Embedder(discord.Client):
         if not self._mark_seen(message.id):
             return
 
+        if message.type is discord.MessageType.reply and message.reference is not None:
+            replied_to = getattr(message.reference.resolved, "author", None)
+            line = reply_line(
+                getattr(replied_to, "display_name", None), message.reference.jump_url
+            )
+            rewritten = with_reply_line(rewritten, line)
+
         try:
             posted = await self._repost(message, rewritten)
         except Exception:
@@ -683,9 +893,11 @@ class Embedder(discord.Client):
             self._seen.pop(message.id, None)
             return
 
+        self._record_repost(posted.id, message.author.id)
         await self._delete_original(message)
 
-    async def _collect_files(self, message: discord.Message) -> List[discord.File]:
+    async def _collect_files(self, message: discord.Message) -> Optional[List[discord.File]]:
+        """Copies of the attachments, or None if any of them could not be copied."""
         files: List[discord.File] = []
         for attachment in message.attachments[:MAX_FILES]:
             try:
@@ -697,6 +909,7 @@ class Embedder(discord.Client):
                     message.id,
                     exc_info=True,
                 )
+                return None
         return files
 
     async def _get_webhook(self, channel: discord.abc.GuildChannel) -> discord.Webhook:
@@ -749,6 +962,8 @@ class Embedder(discord.Client):
 
         for _attempt in range(2):
             files = await self._collect_files(message)
+            if files is None:
+                return None
             try:
                 webhook = await self._get_webhook(hook_channel)
                 sent = await self._webhook_send(
@@ -976,7 +1191,13 @@ def main() -> None:
         log.error("ALLOWED_GUILD_IDS must be a comma-separated list of integers")
         raise SystemExit(1)
 
-    client = Embedder()
+    try:
+        parse_mirrors(os.environ)
+    except ValueError as exc:
+        log.error("%s", exc)
+        raise SystemExit(1)
+
+    client = Embedder(RepostStore(str(REPOST_DB)))
     try:
         # log_handler=None: use the root handler above so journald gets a single stream.
         client.run(token, log_handler=None)

@@ -14,11 +14,19 @@ logged.
 
 ## Mirrors
 
-* Twitter/X → `fixupx.com`
-* Instagram → `oginstagram.com`
-* Reddit → `rxddit.com`
-* TikTok → `tiktokfix.com`
-* Bluesky → `bskx.app`
+| Site | Mirror | Backup | Setting |
+|---|---|---|---|
+| Twitter/X | `fixupx.com` | `vxtwitter.com` | `MIRRORS_TWITTER` |
+| Instagram | `oginstagram.com` | `uuinstagram.com` | `MIRRORS_INSTAGRAM` |
+| Reddit | `vxreddit.com` | `rxddit.com` | `MIRRORS_REDDIT` |
+| TikTok | `tiktokfix.com` | `tnktok.com` | `MIRRORS_TIKTOK` |
+| Bluesky | `bskx.app` | `fxbsky.app` | `MIRRORS_BLUESKY` |
+
+The backup is used when the first mirror returns a server error or does not
+answer within 5 seconds. Each result is remembered for 5 minutes. If every
+mirror is down, the first one is used. To change the list for a site, put its
+setting in `.env` with the hosts in order of preference, then restart the bot.
+A site with only one mirror listed is not checked.
 
 Instagram `/share/*` links are resolved to a canonical `/p`, `/reel`, `/reels`,
 or `/tv` URL first. TikTok short links (`vm.tiktok.com`, `vt.tiktok.com`) are
@@ -54,6 +62,8 @@ Edit `.env`:
 DISCORD_TOKEN=your_bot_token
 # Optional. Restrict to specific servers:
 # ALLOWED_GUILD_IDS=123456789012345678
+# Optional. Mirrors for one site, first choice first:
+# MIRRORS_REDDIT=vxreddit.com,rxddit.com
 ```
 
 Invite the bot to the server with the permissions above, then either run it
@@ -93,7 +103,19 @@ sudo systemctl status discord-embedder@$USER
 3. Tracking query params are stripped.
 4. The original wording and attachments are kept, with only the URLs replaced.
 5. A webhook re-posts as the author, then the original is deleted. If the
-   webhook cannot be used, the original message is left alone.
+   webhook cannot be used, or an attachment cannot be copied, the original
+   message is left alone.
+
+Links in `<angle brackets>` or code formatting are left alone, so use either one
+to post a link without the bot touching it.
+
+Webhooks cannot send replies, so a reposted reply starts with a small line
+naming who it was replying to, with a jump link. The line is left out if it
+would push the message over 2,000 characters.
+
+To remove your own repost, right-click it (long-press on mobile) and choose
+Apps → **Delete my repost**. Only the person who posted it can. It works on
+reposts made since this feature was added.
 
 Edits are handled too: adding a social link later still gets rewritten. That
 edit is logged, and the delete from the rewrite is not.
@@ -112,8 +134,8 @@ Only server `763081865455206450` is watched. Reports go to channel
 * Nothing in the log pings anyone.
 
 The bot keeps about 5,000 recent messages from that server in memory so it can
-quote them. The cache is cleared when the process stops. Nothing is written
-to disk.
+quote them. The cache is cleared when the process stops, and message text is
+never written to disk.
 
 ## Tests
 
@@ -124,14 +146,18 @@ python -m unittest discover -s tests -v
 ## Notes
 
 * Only public posts embed reliably.
-* If a mirror is down, Discord will show a bad/empty embed; the rewritten link
-  is still posted.
+* A mirror that answers normally but serves a broken page is not detected.
+  Discord will show a bad/empty embed; the rewritten link is still posted.
 * Webhook copies from a **bot-created** webhook show Discord's APP badge; that
   cannot be hidden. Create a webhook in the channel's Integrations settings and
   the bot will use it instead, which usually has no APP label.
 * The bot keeps a short in-memory history of one server so the edit and delete
   log can quote messages. It does not write that history to disk, and it never
   pings, DMs, or reacts.
+* `reposts.db`, next to `bot.py`, holds the message id and author id of each
+  repost for the delete command. An entry is removed when the bot sees the repost
+  deleted. If you delete the file, existing reposts can no longer be removed with
+  the command.
 
 ## License
 
